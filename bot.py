@@ -1,6 +1,8 @@
 import asyncio
+import json
 import logging
 import os
+from aiohttp import ClientSession
 from aiohttp.client_exceptions import ClientConnectorError
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.middlewares.base import NextRequestMiddlewareType
@@ -19,24 +21,33 @@ from dotenv import load_dotenv
 
 # .env fayldan tokenni yuklash
 load_dotenv()
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-
-if not BOT_TOKEN:
-    raise ValueError("BOT_TOKEN topilmadi! .env faylini tekshiring.")
-
-bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
+bot: Bot | None = None
+
+
+def get_bot() -> Bot:
+    global bot
+
+    if bot is None:
+        token = os.getenv("BOT_TOKEN")
+        if not token:
+            raise RuntimeError("BOT_TOKEN environment variable is required.")
+
+        bot = Bot(token=token)
+        bot.session.middleware.register(retry_connection_errors)
+
+    return bot
 
 
 async def retry_connection_errors(
     make_request: NextRequestMiddlewareType[TelegramType],
-    bot_instance: Bot,
+    bot: Bot,
     method: TelegramMethod[TelegramType],
 ) -> Response[TelegramType]:
     attempt = 0
     while True:
         try:
-            return await make_request(bot_instance, method)
+            return await make_request(bot, method)
         except TelegramNetworkError as error:
             if not isinstance(error.__cause__, ClientConnectorError) or attempt >= 3:
                 raise
@@ -50,9 +61,6 @@ async def retry_connection_errors(
             )
             await asyncio.sleep(delay)
             attempt += 1
-
-
-bot.session.middleware.register(retry_connection_errors)
 
 
 @dp.errors()
@@ -107,6 +115,63 @@ QUESTIONS = [
 user_sessions = {}
 
 
+async def redis_command(*command: str) -> object:
+    url = os.getenv("UPSTASH_REDIS_REST_URL")
+    token = os.getenv("UPSTASH_REDIS_REST_TOKEN")
+    if not url or not token:
+        raise RuntimeError(
+            "UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN are required "
+            "for persistent quiz sessions on Vercel."
+        )
+
+    async with ClientSession() as session:
+        async with session.post(
+            url.rstrip("/"),
+            json=list(command),
+            headers={"Authorization": f"Bearer {token}"},
+        ) as response:
+            response.raise_for_status()
+            payload = await response.json()
+
+    if "error" in payload:
+        raise RuntimeError(f"Upstash Redis command failed: {payload['error']}")
+    return payload["result"]
+
+
+async def get_user_session(user_id: int) -> dict[str, int] | None:
+    if os.getenv("VERCEL") != "1":
+        return user_sessions.get(user_id)
+
+    stored_session = await redis_command("GET", f"quiz-session:{user_id}")
+    if stored_session is None:
+        return None
+    if not isinstance(stored_session, str):
+        raise RuntimeError("Upstash returned an invalid quiz session.")
+    return json.loads(stored_session)
+
+
+async def set_user_session(user_id: int, session: dict[str, int]) -> None:
+    if os.getenv("VERCEL") != "1":
+        user_sessions[user_id] = session
+        return
+
+    await redis_command(
+        "SET",
+        f"quiz-session:{user_id}",
+        json.dumps(session),
+        "EX",
+        "3600",
+    )
+
+
+async def delete_user_session(user_id: int) -> None:
+    if os.getenv("VERCEL") != "1":
+        user_sessions.pop(user_id, None)
+        return
+
+    await redis_command("DEL", f"quiz-session:{user_id}")
+
+
 def get_question_keyboard(q_index: int) -> InlineKeyboardMarkup:
     options = QUESTIONS[q_index]["options"]
     buttons = [
@@ -133,20 +198,20 @@ async def cmd_start(message: Message):
 @dp.callback_query(F.data == "start_quiz")
 async def start_quiz(callback: CallbackQuery):
     user_id = callback.from_user.id
-    user_sessions[user_id] = {"index": 0, "score": 0}
 
     q = QUESTIONS[0]
     await callback.message.edit_text(
         text=q["question"],
         reply_markup=get_question_keyboard(0),
     )
+    await set_user_session(user_id, {"index": 0, "score": 0})
     await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("ans:"))
 async def handle_answer(callback: CallbackQuery):
     user_id = callback.from_user.id
-    session = user_sessions.get(user_id)
+    session = await get_user_session(user_id)
 
     if not session:
         await callback.answer("Testni boshlash uchun /start bosing.", show_alert=True)
@@ -154,6 +219,11 @@ async def handle_answer(callback: CallbackQuery):
 
     _, q_idx_str, opt_idx_str = callback.data.split(":")
     q_idx, opt_idx = int(q_idx_str), int(opt_idx_str)
+    if not 0 <= q_idx < len(QUESTIONS) or not 0 <= opt_idx < len(
+        QUESTIONS[q_idx]["options"]
+    ):
+        await callback.answer("Javob noto‘g‘ri.")
+        return
 
     # Eski tugma qayta bosilishining oldini olish
     if q_idx != session["index"]:
@@ -177,6 +247,7 @@ async def handle_answer(callback: CallbackQuery):
             text=f"{feedback}\n\n{next_q['question']}",
             reply_markup=get_question_keyboard(session["index"]),
         )
+        await set_user_session(user_id, session)
     else:
         score = session["score"]
         total = len(QUESTIONS)
@@ -196,18 +267,19 @@ async def handle_answer(callback: CallbackQuery):
             parse_mode="Markdown",
             reply_markup=retry_kb,
         )
-        user_sessions.pop(user_id, None)
+        await delete_user_session(user_id)
 
     await callback.answer()
 
 
 async def main():
     print("Bot ishga tushmoqda...")
+    bot_instance = get_bot()
     retry_delay = 1
     try:
         while True:
             try:
-                await bot.me()
+                await bot_instance.me()
                 break
             except TelegramNetworkError as error:
                 logging.warning(
@@ -218,9 +290,9 @@ async def main():
                 await asyncio.sleep(retry_delay)
                 retry_delay = min(retry_delay * 2, 30)
 
-        await dp.start_polling(bot, close_bot_session=False)
+        await dp.start_polling(bot_instance, close_bot_session=False)
     finally:
-        await bot.session.close()
+        await bot_instance.session.close()
 
 
 if __name__ == "__main__":
